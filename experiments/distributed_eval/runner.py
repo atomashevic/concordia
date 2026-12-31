@@ -8,13 +8,16 @@ between calls. A failed stage aborts the round before game state is committed.
 
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, replace
+from copy import deepcopy
+from dataclasses import asdict, dataclass, replace
 import json
+from itertools import repeat
 from typing import Protocol
 
 from jsonschema import Draft202012Validator
 
 from experiments.distributed_eval.contacts import ContactLists
+from experiments.distributed_eval.records import RoundTrace, RunStore
 
 STOP = 'STOP'
 MAX_REPLIES = 2
@@ -119,31 +122,39 @@ def _check_message(view: View, target: str, message: Message) -> None:
     raise ValueError(f'Invalid referral from {view.agent}: {peer!r}')
 
 
-def _send(view: View, agent: Agent) -> tuple[list[Choice], list[Request]]:
+def _call(trace, action, method, view, *args):
+  if trace is None:
+    return method(view, *args)
+  return trace.call(action, method, view, *args)
+
+
+def _send(
+    view: View, agent: Agent, trace=None
+) -> tuple[list[Choice], list[Request]]:
   choices = []
   requests = []
   remaining = list(view.contacts)
   while remaining and len(requests) < view.budget:
     menu = (*remaining, STOP)
-    peer = agent.choose(view, menu)
+    peer = _call(trace, 'choose', agent.choose, view, menu)
     if peer not in menu:
       raise ValueError(f'Invalid choice from {view.agent}: {peer!r}')
     choices.append(Choice(view.agent, menu, peer))
     if peer == STOP:
       break
     remaining.remove(peer)
-    message = agent.request(view, peer)
+    message = _call(trace, 'request', agent.request, view, peer)
     _check_message(view, peer, message)
     requests.append(Request(view.agent, peer, message))
   return choices, requests
 
 
 def _answer(
-    view: View, agent: Agent, inbox: tuple[Request, ...]
+    view: View, agent: Agent, inbox: tuple[Request, ...], trace=None
 ) -> dict[str, Message]:
   if not inbox:
     return {}
-  selected = agent.select_replies(view, inbox)
+  selected = _call(trace, 'select_replies', agent.select_replies, view, inbox)
   by_sender = {req.sender: req for req in inbox}
   if (
       not isinstance(selected, tuple)
@@ -154,7 +165,7 @@ def _answer(
     raise ValueError(f'Invalid reply selection from {view.agent}: {selected!r}')
   replies = {}
   for peer in selected:
-    message = agent.reply(view, by_sender[peer])
+    message = _call(trace, 'reply', agent.reply, view, by_sender[peer])
     _check_message(view, peer, message)
     replies[peer] = message
   return replies
@@ -214,6 +225,8 @@ class GameMaster:
       decision_schema: dict,
       grade: Callable[[View, tuple[Exchange, ...], dict], object],
       workers: int = 1,
+      records: RunStore | None = None,
+      resume: bool = False,
       observe_peer: Callable[[Message], PeerObservation] | None = None,
   ):
     if not agents or STOP in agents:
@@ -237,16 +250,135 @@ class GameMaster:
     }
     self._task: dict[str, tuple[Exchange, ...]] = {}
 
+    self._records = records
+    if records is not None:
+      if any(
+          hasattr(a, 'get_state') != hasattr(a, 'set_state')
+          for a in agents.values()
+      ):
+        raise ValueError('Agents need both state methods or neither')
+      settings = dict(
+          schema=decision_schema,
+          contact_mode=contacts.contact_mode,
+          initial_contacts=self._ordered(),
+          agents={
+              n: dict(
+                  kind=type(a).__qualname__,
+                  settings=a.record_config()
+                  if hasattr(a, 'record_config')
+                  else {},
+              )
+              for n, a in self._agents.items()
+          },
+      )
+      state = records.load(settings, resume)
+      if state is not None:
+        self._restore(state)
+    elif resume:
+      raise ValueError('Resume requires a RunStore')
+
+  @property
+  def position(self):
+    """Current batch and next round, or (0, 1) before start_batch."""
+    return self._batch, self._round + 1
+
+  def _ordered(self):
+    return {n: self._contacts.available(n) for n in self._agents}
+
+  def _agent_states(self):
+    return {
+        n: deepcopy(a.get_state())
+        for n, a in self._agents.items()
+        if hasattr(a, 'get_state')
+    }
+
+  def _save(self, previous, events):
+    state = dict(
+        batch=self._batch,
+        round=self._round,
+        prompts=self._prompts,
+        contacts=self._ordered(),
+        agents=self._agent_states(),
+        history={
+            n: [asdict(h) for h in entries]
+            for n, entries in self._history.items()
+        },
+        task={
+            n: [asdict(e) for e in entries] for n, entries in self._task.items()
+        },
+        rng=self._records.rng.getstate(),
+    )
+    self._records.commit(previous, state, events)
+
+  def _restore(self, state):
+    names = self._agents.keys()
+    if (
+        state['batch'] < 1
+        or state['round'] < 0
+        or any(
+            state[k].keys() != names
+            for k in ('prompts', 'history', 'task', 'contacts')
+        )
+        or state['agents'].keys() != self._agent_states().keys()
+        or not all(isinstance(p, str) for p in state['prompts'].values())
+    ):
+      raise ValueError('Invalid checkpoint roster or prompts')
+    history = {}
+    task = {}
+    for name in names:
+      entries = []
+      for item in state['history'][name]:
+        item['last_contact'] = tuple(item['last_contact'])
+        h = PeerHistory(**item)
+        if (
+            h.peer not in names
+            or h.peer == name
+            or not 0 <= h.answered <= h.sent
+            or h.last_contact > (state['batch'], state['round'])
+        ):
+          raise ValueError('Invalid peer history')
+        entries.append(h)
+      history[name] = tuple(entries)
+      exchanges = []
+      for item in state['task'][name]:
+        req = item['request']
+        pair = {req['sender'], req['recipient']}
+        if len(pair) != 2 or name not in pair or not pair <= names:
+          raise ValueError('Invalid private exchange')
+        request = Request(
+            req['sender'], req['recipient'], Message(**req['message'])
+        )
+        reply = Message(**item['reply']) if item['reply'] is not None else None
+        exchanges.append(Exchange(request, reply))
+      task[name] = tuple(exchanges)
+    version, internal, gaussian = state['rng']
+    self._records.rng.setstate((version, tuple(internal), gaussian))
+    self._contacts.restore(state['contacts'])
+    for n, data in state['agents'].items():
+      self._agents[n].set_state(data)
+      if json.loads(json.dumps(self._agents[n].get_state())) != data:
+        raise ValueError('Agent state restoration failed')
+    self._batch, self._round = state['batch'], state['round']
+    self._prompts, self._task, self._history = state['prompts'], task, history
+
   def start_batch(self, prompts: Mapping[str, str]) -> None:
     """Replace private data and task memory while retaining social memory."""
     if prompts.keys() != self._agents.keys() or not all(
         isinstance(p, str) for p in prompts.values()
     ):
       raise ValueError('Supply one private prompt per agent')
+    before = self._batch, self._round, self._prompts, self._task
     self._batch += 1
     self._round = 0
     self._prompts = dict(prompts)
     self._task = {name: () for name in self._agents}
+
+    if self._records is not None:
+      try:
+        self._save(before[:2], [])
+      except Exception:
+        self._batch, self._round, self._prompts, self._task = before
+        raise
 
   def run_round(self, budgets: Mapping[str, int]) -> RoundResult:
     """Collect requests, collect replies, validate decisions, then commit."""
@@ -256,6 +388,31 @@ class GameMaster:
         type(b) is int and b >= 0 for b in budgets.values()
     ):
       raise ValueError('Supply one nonnegative integer budget per agent')
+    if self._records is None:
+      return self._run(budgets, None)
+    trace = RoundTrace(self._agents)
+    previous = self._batch, self._round
+    history, task, ordered = self._history, self._task, self._ordered()
+    states, rng = self._agent_states(), self._records.rng.getstate()
+    try:
+      result = self._run(budgets, trace)
+      self._save(previous, trace.events(result, budgets))
+      return result
+    except Exception as exc:
+      self._batch, self._round = previous
+      self._history, self._task = history, task
+      self._contacts.restore(ordered)
+      self._records.rng.setstate(rng)
+      for n, state in states.items():
+        self._agents[n].set_state(state)
+      source = trace.failures.get(id(exc), (None, 'round'))
+      try:
+        self._records.error(self._batch, self._round + 1, exc, source)
+      except Exception as log_error:
+        exc.add_note(f'Could not persist failure: {log_error}')
+      raise
+
+  def _run(self, budgets, trace):
     views = {
         name: View(
             name,
@@ -273,7 +430,9 @@ class GameMaster:
     # Each map is exhausted before the next stage. Requests stay in sender
     # and draw order even when a later worker finishes first.
     with ThreadPoolExecutor(max_workers=self._workers) as pool:
-      sent = list(pool.map(_send, views.values(), self._agents.values()))
+      sent = list(
+          pool.map(_send, views.values(), self._agents.values(), repeat(trace))
+      )
       choices = tuple(c for draws, _ in sent for c in draws)
       requests = [req for _, messages in sent for req in messages]
       inboxes = {name: [] for name in views}
@@ -284,6 +443,7 @@ class GameMaster:
           views.values(),
           self._agents.values(),
           map(tuple, inboxes.values()),
+          repeat(trace),
       )
       replies = dict(zip(views, answers, strict=True))
       exchanges = tuple(
@@ -297,7 +457,11 @@ class GameMaster:
       local = {name: tuple(items) for name, items in visible.items()}
 
       def decide(name: str) -> dict:
-        raw = self._agents[name].decide(views[name], local[name])
+        raw = _call(
+            trace, 'decide', self._agents[name].decide, views[name], local[name]
+        )
+        if trace is not None:
+          trace.raw_decisions[name] = raw
         decision = json.loads(
             raw,
             parse_constant=_reject_constant,

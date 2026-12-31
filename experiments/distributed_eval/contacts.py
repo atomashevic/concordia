@@ -37,6 +37,24 @@ class ContactLists:
   def available(self, agent: str) -> tuple[str, ...]:
     return self._contacts[agent]
 
+  def restore(self, ordered: Mapping[str, Sequence[str]]) -> None:
+    """Restore outgoing lists without losing their eviction order."""
+    if ordered.keys() != self._contacts.keys():
+      raise ValueError('Contact roster mismatch')
+    updated = {}
+    for name in self.peers:
+      peers = tuple(ordered[name])
+      expected = set(self.peers) - {name}
+      if (
+          len(set(peers)) != len(peers)
+          or not set(peers) <= expected
+          or (self.contact_mode == 'full' and set(peers) != expected)
+          or (self.contact_mode == 'sparse' and not 6 <= len(peers) <= 14)
+      ):
+        raise ValueError('Invalid contact list')
+      updated[name] = peers
+    self._contacts = updated
+
   def advance_round(
       self,
       referrals: Iterable[tuple[str, str, str]],

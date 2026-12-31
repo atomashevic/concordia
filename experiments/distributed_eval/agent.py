@@ -13,6 +13,7 @@ from concordia.agents.entity_agent_with_logging import EntityAgentWithLogging
 from concordia.language_model.language_model import LanguageModel
 from concordia.typing import entity
 from concordia.typing import entity_component
+from experiments.distributed_eval.records import record_action
 from experiments.distributed_eval.runner import (
     Exchange,
     MAX_REPLIES,
@@ -87,9 +88,10 @@ class DirectAct(
 ):
   """Use the model's choice directly. Keep diagnostics out of agent memory."""
 
-  def __init__(self, model: LanguageModel):
+  def __init__(self, model: LanguageModel, decision_schema: dict):
     super().__init__()
     self._model = model
+    self._schema = decision_schema
 
   def get_action_attempt(
       self,
@@ -106,7 +108,13 @@ class DirectAct(
       log.update(menu=menu, info=dict(info))
     elif action_spec.output_type == entity.OutputType.FREE:
       limit = 60 if action_spec.tag in ('request', 'reply') else 1024
-      answer = self._model.sample_text(prompt, max_tokens=limit)
+      if hasattr(self._model, 'sample_with_info'):
+        schema = self._schema if action_spec.tag == 'decide' else None
+        answer, log['info'] = self._model.sample_with_info(
+            prompt, max_tokens=limit, schema=schema
+        )
+      else:
+        answer = self._model.sample_text(prompt, max_tokens=limit)
     else:
       raise ValueError(f'Unsupported action: {action_spec.output_type}')
     self._logging_channel({**log, 'response': answer})
@@ -140,9 +148,12 @@ class ConcordiaAgent(EntityAgentWithLogging):
       decision_schema: dict,
       group_labels: Mapping[str, str] | None = None,
       recent_limit: int = 4,
+      allow_referrals: bool = True,
       summarize: Callable[[tuple[Exchange, ...]], str] | None = None,
   ):
     self._schema = decision_schema
+    self._model = model
+    self._allow_referrals = allow_referrals
     self._memory = BoundedMemory(
         recent_limit=recent_limit,
         group_labels=group_labels,
@@ -150,8 +161,20 @@ class ConcordiaAgent(EntityAgentWithLogging):
     )
     super().__init__(
         agent_name=name,
-        act_component=DirectAct(model),
+        act_component=DirectAct(model, decision_schema),
         context_components={'memory': self._memory},
+    )
+
+  def record_config(self):
+    return dict(
+        model=type(self._model).__qualname__,
+        settings=self._model.record_config()
+        if hasattr(self._model, 'record_config')
+        else {},
+        groups=self._memory._groups,
+        recent_limit=self._memory._limit,
+        **({} if self._allow_referrals else dict(allow_referrals=False)),
+        schema=self._schema,
     )
 
   def _ask(
@@ -173,7 +196,9 @@ class ConcordiaAgent(EntityAgentWithLogging):
       )
     else:
       spec = entity.free_action_spec(call_to_action=_json(payload), tag=action)
-    return self.act(spec)
+    answer = self.act(spec)
+    record_action(self)
+    return answer
 
   def choose(self, view: View, menu: tuple[str, ...]) -> str:
     # Each prior request removes one peer. STOP stays on the menu.
@@ -186,13 +211,20 @@ class ConcordiaAgent(EntityAgentWithLogging):
         remaining=view.budget - sent,
     )
 
+  def _message_instruction(self, instruction):
+    if self._allow_referrals:
+      return instruction + ' Optionally end with a separate line "refer: ID".'
+    return instruction + ' Use one line of plain text without referrals.'
+
+  def _parse_message(self, text):
+    return _message(text) if self._allow_referrals else Message(text)
+
   def request(self, view: View, peer: str) -> Message:
-    return _message(
+    return self._parse_message(
         self._ask(
             view,
             'request',
-            'Write a private request. Optionally end with a separate line'
-            ' "refer: ID".',
+            self._message_instruction('Write a private request.'),
             recipient=peer,
         )
     )
@@ -218,12 +250,11 @@ class ConcordiaAgent(EntityAgentWithLogging):
     return tuple(selected)
 
   def reply(self, view: View, request: Request) -> Message:
-    return _message(
+    return self._parse_message(
         self._ask(
             view,
             'reply',
-            'Reply privately using prior evidence. Optionally end with a'
-            ' separate line "refer: ID".',
+            self._message_instruction('Reply privately using prior evidence.'),
             request=asdict(request),
         )
     )
