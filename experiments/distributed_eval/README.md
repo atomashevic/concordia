@@ -1,4 +1,21 @@
-# Five-agent Concordia demo
+# Distributed evaluation in Concordia
+
+## Task list
+
+- [ ] Run the [scripted demo](#run-without-a-gpu) and look at the messages and decisions from one round.
+- [ ] Generate one batch of scores following the [research design](../../DESIGN.md). Vary how the six agents share the penalties for each candidate.
+- [ ] Use the same scores for both rings. Check that each group has exactly one correct answer. Across batches, does one ring consistently favour candidates that rank higher on the group's own criterion?
+- [ ] Write the private prompts and specify what each agent reports at the end of a round.
+- [ ] Track which scores each agent received, from whom and when. Distinguish an independent assessment from a forwarded verdict.
+- [ ] Implement the [three outcome measures](../../DESIGN.md#outcomes). When an agent makes a mistake, can we tell whether it lacked the evidence or had it and drew the wrong conclusion?
+- [ ] Run both rings with 30 scripted agents for five batches of eight rounds. Keep the initial contacts and private scores identical across paired runs.
+- [ ] Pilot one round with [llama.cpp](#run-with-qwen). Check the decisions, citations and choice probabilities. See how much context the busiest agents use.
+- [ ] Compare the model with the [three baseline policies](../../DESIGN.md#baseline-policies). Then vary contact budgets, access, group labels and penalty concentration separately.
+- [ ] Construct two directed networks, one for all requests and one for requests that received a reply. Do agents change whom they contact when we change which groups they need? How does this affect accuracy and verification?
+
+Before the main runs, we still need to agree on what counts as evidence that a candidate passes, how to treat conflicting reports, how to define early lock-in and how many paired runs to use.
+
+## Five-agent demo
 
 Run from the shared checkout on `pvgpu1`. **llama.cpp is the default** for the demo, its Python entry point and the benchmark. Live runs need a server listening on `127.0.0.1:11436`. Use `--backend scripted` to develop and test the task without a server. Inspection always runs offline.
 
@@ -33,7 +50,9 @@ Each round has five decisions. `correct` counts answers equal to C4. `sufficient
 
 ## Run with Qwen
 
-The client and server must be on the same host. Use one backend at a time. The server operator checks GPU load, memory and the existing services before starting a model. The [llama.cpp launcher](serve_llama.sh) uses the model owner's local installation. See [server setup](../../implementation.md#3b-llamacpp-for-complete-action-probabilities). The client needs no access to the model owner's private files. Use llama.cpp for complete action probabilities.
+The A30 on `pvgpu1` is shared. Run `watch -n 2 nvidia-smi` in a second terminal to monitor it. Check both `GPU-Util` and `Memory-Usage`. Other jobs can keep the GPU busy even when most of its memory is free.
+
+Run the client and server on the same host. Use one backend at a time. The [llama.cpp launcher](serve_llama.sh) uses the model owner's local installation. See [server setup](../../implementation.md#3b-llamacpp-for-complete-action-probabilities). The client needs no access to the model owner's private files. Use llama.cpp for complete action probabilities.
 
 After the server is ready, reuse the shell variables above. This example runs all three rounds in a detached process.
 
